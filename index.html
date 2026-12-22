@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- 文章をこの画面から外へ送れないようにする -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="format-detection" content="telephone=no">
+<title>声でLINE</title>
+<style>
+:root{--bg:#f4f6f5;--card:#fff;--ink:#17211c;--sub:#56635c;--line:#cbd5cf;--main:#067a3d;--rec:#c62828;--ok:#e2f5e9;--warn:#fff1d6}
+@media (prefers-color-scheme:dark){:root{--bg:#121614;--card:#1d2421;--ink:#eef3f0;--sub:#a9b6af;--line:#3b4741;--ok:#153a26;--warn:#443413}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font-family:-apple-system,"Hiragino Sans","Yu Gothic UI",sans-serif;-webkit-text-size-adjust:100%}
+main{min-height:100dvh;max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:10px;
+ padding:calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left))}
+button,a.btn{font:inherit;font-weight:700;border-radius:14px;border:1px solid var(--line);background:var(--card);color:var(--ink);
+ min-height:48px;padding:8px;text-align:center;text-decoration:none;display:flex;align-items:center;justify-content:center;touch-action:manipulation;cursor:pointer}
+button:focus-visible,a:focus-visible,textarea:focus-visible{outline:3px solid #2b7de9;outline-offset:2px}
+#status{min-height:64px;border-radius:14px;padding:10px;display:flex;align-items:center;justify-content:center;text-align:center;
+ font-size:17px;font-weight:700;line-height:1.45;background:var(--card)}
+#status.ok{background:var(--ok);font-size:26px}
+#status.warn{background:var(--warn)}
+textarea{flex:1 1 130px;min-height:130px;width:100%;resize:none;font:inherit;font-size:19px;line-height:1.6;padding:12px;
+ border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink)}
+textarea::placeholder{color:var(--sub);opacity:1}
+#talk{min-height:124px;font-size:28px;background:var(--main);color:#fff;border:0;border-radius:24px}
+#talk.rec{background:var(--rec)}
+#copy{min-height:76px;font-size:24px;background:#1557b0;color:#fff;border:0}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#fixed{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub);line-height:1.4}
+#fixed span{flex:1;overflow-wrap:anywhere}
+#fixed button{flex:none;font-size:14px;padding:6px 12px;min-height:44px}
+.off{opacity:.45;pointer-events:none}
+</style>
+</head>
+<body>
+<main>
+  <div id="status" role="status" aria-live="polite">ボタンを押して話してください</div>
+  <textarea id="text" aria-label="文章" placeholder="話した言葉がここに出ます。押すと直せます。"></textarea>
+  <div id="fixed" hidden><span id="fixedText"></span><button id="undo" type="button">元に戻す</button></div>
+  <button id="copy" type="button" hidden>コピー</button>
+  <button id="talk" type="button">話す</button>
+  <div class="row">
+    <button id="redo" type="button">やり直し</button>
+    <button id="clear" type="button">消す</button>
+  </div>
+  <a id="line" class="btn off" aria-disabled="true">LINEで開く（送る相手を選ぶ）</a>
+</main>
+<script>
+"use strict";
+/* ---- 言葉の直し ----
+   元は「音声入力の言葉の辞書.md」。人の名前は入れていない。
+   「真剣」「当選」「歴史」「文字」など、ふつうの文にも出る言葉は、勝手に変わると困るので入れていない。 */
+const WORDS = [
+  [/指令塔|司令島/g, "司令塔"],
+  [/スレット(?!ド)/g, "スレッド"],
+  [/ゼネシス|ゼニス/g, "ジェネシス"],
+  [/揚げーと|あげーと/g, "アゲート"],
+  [/当身|東身/g, "東進"],
+  [/(?:答申|当心|当選|投信)(?=沼田校|の模試|模試)/g, "東進"],
+  [/部門開議/g, "部門会議"],
+  [/現場官吏/g, "現場管理"],
+  [/放射(?=向け)/g, "保護者"],
+  [/学力(?:ポス|ぽす)/g, "学力POS"],
+  [/AI(?:工社長|校舎町)/g, "AI校舎長"],
+  [/統一てすと/g, "統一テスト"],
+  [/テールスケール|テイルスケル/g, "Tailscale"],
+  [/コーデックス|コデックス/g, "Codex"],
+  [/ジェミニー|じぇみに/g, "Gemini"]
+];
+const EDGE = "(^|[、。！？!?\\s])";
+function tidy(raw) {
+  const changes = [];
+  let s = raw;
+  const before = s;
+  s = s.replace(/(?<![一-龠々])(?:えーっと|えーと|えっと|ええっと|ええと)[、，,\s]*/g, "");
+  s = s.replace(new RegExp(EDGE + "(?:(?:あのー+|あのう|えー+)[、，,\\s]*|あの[、，,]\\s*)", "g"), "$1");
+  if (s !== before) changes.push("「えーと」などを消しました");
+  for (const [re, to] of WORDS) s = s.replace(re, m => { changes.push(m + "→" + to); return to; });
+  s = s.replace(/([ぁ-んァ-ヶ一-龠々ー、。])[ 　]+(?=[ぁ-んァ-ヶ一-龠々ー])/g, "$1")
+       .replace(/、{2,}/g, "、").replace(/^[、\s]+/, "").trim();
+  return { text: s, changes: [...new Set(changes)] };
+}
+
+/* ---- 画面 ---- */
+const $ = id => document.getElementById(id);
+const box = $("text"), talk = $("talk"), copyBtn = $("copy"), lineLink = $("line");
+let session = null;      // いま聞いている1回分
+let copied = true;       // 今の文章がコピー済みか（済みなら次は新しい文章から始める）
+let undoText = null;
+let copyNo = 0;          // 古いコピーの結果を画面に出さないための番号
+
+function say(msg, kind) { $("status").textContent = msg; $("status").className = kind || ""; }
+function refresh() {
+  const t = box.value.trim(), on = !!session;
+  talk.textContent = on ? "終わってコピー" : "話す";
+  talk.classList.toggle("rec", on);
+  const usable = t && !on;
+  lineLink.classList.toggle("off", !usable);
+  lineLink.setAttribute("aria-disabled", String(!usable));
+  if (usable) lineLink.href = "https://line.me/R/share?text=" + encodeURIComponent(t.toWellFormed ? t.toWellFormed() : t);
+  else lineLink.removeAttribute("href");
+}
+function note(msg, before) {
+  undoText = before;
+  $("fixedText").textContent = msg;
+  $("fixed").hidden = !msg;
+}
+function setTidied(raw) {
+  const r = tidy(raw);
+  box.value = r.text;
+  note(r.changes.length ? "直した所：" + r.changes.join("、") : "", raw);
+  return r.text;
+}
+
+/* ---- コピー ---- */
+// textPromise を待つ間も「ボタンを押した操作の中」と認めてもらうため、ClipboardItem に Promise を渡す
+async function copyFrom(textPromise) {
+  const no = ++copyNo;
+  try {
+    if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+      const blob = textPromise.then(t => new Blob([t], { type: "text/plain" }));
+      blob.catch(() => {});
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+    } else {
+      await navigator.clipboard.writeText(await textPromise);
+    }
+    await textPromise;
+    if (no === copyNo) copyDone();
+  } catch (e) {
+    const t = await textPromise.catch(() => "");
+    if (no !== copyNo) return;
+    if (t) askCopy("コピーできませんでした。青いボタンを押してください");
+  }
+}
+function copyDone() {
+  copied = true;
+  copyBtn.hidden = true;
+  say("コピーしました", "ok");
+}
+function askCopy(msg) {
+  copied = false;
+  copyBtn.hidden = false;
+  say(msg, "warn");
+}
+function oldCopy() {     // 新しい方法がだめな時の、昔からの方法
+  box.focus(); box.select(); box.setSelectionRange(0, box.value.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  box.setSelectionRange(box.value.length, box.value.length); box.blur();
+  return ok;
+}
+copyBtn.onclick = async () => {
+  const t = setTidied(box.value);
+  refresh();
+  if (!t) { copyBtn.hidden = true; return say("文章がありません", "warn"); }
+  const no = ++copyNo;
+  let ok = false;
+  try { await navigator.clipboard.writeText(t); ok = true; } catch (e) { ok = oldCopy(); }
+  if (no !== copyNo) return;
+  ok ? copyDone() : askCopy("コピーできません。文章を長く押して「コピー」を選んでください");
+};
+
+/* ---- 聞き取り ---- */
+const KEYBOARD = "上の欄を押して、キーボードのマイクで話してください";
+const ERRORS = {
+  "not-allowed": "マイクが許可されていません。" + KEYBOARD,
+  "service-not-allowed": "ここでは聞き取りが使えません。" + KEYBOARD,
+  "audio-capture": "マイクが使えません。" + KEYBOARD,
+  "network": "通信できず聞き取れません。" + KEYBOARD
+};
+function start(fresh) {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Rec) return say("ここでは聞き取りが使えません。" + KEYBOARD, "warn");
+  copyNo++;
+  const base = fresh || copied ? "" : box.value.trim();
+  const before = box.value;
+  const s = { rec: new Rec(), base, heard: "", ended: false, error: "", finish: null, timer: 0 };
+  s.rec.lang = "ja-JP"; s.rec.continuous = true; s.rec.interimResults = true;
+  s.rec.onresult = e => {
+    if (session !== s) return;
+    clearTimeout(s.timer);
+    s.heard = Array.from(e.results, r => r[0].transcript).join("");
+    box.value = s.base + (s.base && s.heard ? "\n" : "") + s.heard;
+    box.scrollTop = box.scrollHeight;
+    if (!s.finish && !s.ended) say("聞いています");
+  };
+  s.rec.onerror = e => { s.error = e.error; };
+  s.rec.onend = () => {
+    clearTimeout(s.timer);
+    s.ended = true;
+    if (s.finish) return s.finish();
+    if (session !== s) return;
+    if (s.heard) return say("聞き取りが止まりました。赤いボタンでコピーします", "warn");
+    session = null;
+    if (!box.value) box.value = s.base;
+    refresh();
+    say(ERRORS[s.error] || "声が聞き取れませんでした。もう一度押すか、" + KEYBOARD, "warn");
+  };
+  session = s;
+  box.value = base; box.blur();
+  note("", null); copyBtn.hidden = true;
+  refresh(); say("聞いています。話してください");
+  // iPhoneには、マイクが動いて見えるのに文字が来ない不具合の報告がある
+  s.timer = setTimeout(() => { if (session === s && !s.heard) say("文字が出ない時は、" + KEYBOARD, "warn"); }, 7000);
+  try { s.rec.start(); }
+  catch (e) { session = null; box.value = before; refresh(); say("聞き取りを始められません。" + KEYBOARD, "warn"); }
+}
+function stop() {
+  const s = session;
+  if (s.finish) return;                       // 二度押し
+  clearTimeout(s.timer);
+  talk.disabled = true;
+  say("文章を整えています");
+  const done = new Promise((resolve, reject) => {
+    let over = false;
+    s.finish = () => {
+      if (over) return;
+      over = true;
+      const t = s.heard ? setTidied(box.value) : "";
+      session = null; talk.disabled = false; refresh();
+      if (t) { copied = false; resolve(t); }
+      else {
+        say(ERRORS[s.error] || "声が聞き取れませんでした。もう一度押すか、" + KEYBOARD, "warn");
+        reject(new Error("空"));
+      }
+    };
+  });
+  done.catch(() => {});
+  copyFrom(done);                             // 押した操作の中で始める
+  if (s.ended) s.finish();
+  else {
+    try { s.rec.stop(); } catch (e) {}
+    setTimeout(s.finish, 1500);               // 終わりの合図が来ない時も待ち続けない
+  }
+}
+function cancel() {
+  const s = session;
+  if (!s) return;
+  session = null;
+  clearTimeout(s.timer);
+  try { s.rec.abort(); } catch (e) {}
+}
+talk.onclick = () => session ? stop() : start(false);
+$("redo").onclick = () => {
+  if (session && session.finish) return;
+  cancel(); start(true);
+};
+$("clear").onclick = () => {
+  if (session && session.finish) return;
+  cancel(); copyNo++;
+  const old = box.value;
+  box.value = ""; copied = true; copyBtn.hidden = true;
+  note(old ? "文章を消しました" : "", old);
+  refresh(); say("ボタンを押して話してください");
+};
+$("undo").onclick = () => {
+  if (session) return;
+  box.value = undoText || "";
+  note("", null); refresh();
+  // 戻した文章をもう一度整えると同じ直しが入るので、そのままコピーする
+  copyFrom(Promise.resolve(box.value));
+};
+/* 文字の欄を押したら、聞き取りをやめて手直し・キーボードのマイクに譲る */
+box.addEventListener("focus", () => {
+  if (!session || session.finish) return;
+  cancel(); copied = !box.value; refresh();
+  say("ここで直すか、キーボードのマイクで話せます");
+  copyBtn.hidden = !box.value;
+});
+box.addEventListener("input", () => {
+  copyNo++; copied = !box.value.trim(); note("", null);
+  copyBtn.hidden = copied; refresh();
+  say(copied ? "ボタンを押して話してください" : "直したら、青いボタンでコピーします");
+});
+if (navigator.standalone) say("ホーム画面からでは聞き取れないことがあります。Safariで開いてください", "warn");
+refresh();
+</script>
+</body>
+</html>
