@@ -30,26 +30,47 @@ textarea{flex:1 1 130px;min-height:130px;width:100%;resize:none;font:inherit;fon
 textarea::placeholder{color:var(--sub);opacity:1}
 #talk{min-height:124px;font-size:28px;background:var(--main);color:#fff;border:0;border-radius:24px}
 #talk.rec{background:var(--rec)}
+#talk.wait{background:#8a5a00}
+#talk:active{transform:scale(.97);filter:brightness(.8)}
+#talk small{display:block;font-size:16px}
 #copy{min-height:76px;font-size:24px;background:#1557b0;color:#fff;border:0}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 #fixed{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub);line-height:1.4}
 #fixed span{flex:1;overflow-wrap:anywhere}
 #fixed button{flex:none;font-size:14px;padding:6px 12px;min-height:44px}
 .off{opacity:.45;pointer-events:none}
+body.typing #talk,body.typing #help{display:none}
+#help{border:1px solid var(--line);border-radius:14px;padding:10px;background:var(--card);font-size:15px;line-height:1.5;display:flex;flex-direction:column;gap:8px}
+#help.on{background:var(--warn);border-width:2px}
+#help p{margin:0}
+#kb{min-height:64px;font-size:20px;border:2px solid #1557b0}
+details{font-size:14px;color:var(--sub);line-height:1.6}
+summary{min-height:44px;display:flex;align-items:center;cursor:pointer}
+#diag{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit}
 </style>
 </head>
 <body>
 <main>
-  <div id="status" role="status" aria-live="polite">ボタンを押して話してください</div>
+  <div id="status" role="status" aria-live="polite">準備しています。このまま変わらない時は、Safariで開き直してください</div>
+  <button id="talk" type="button" disabled>準備中</button>
+  <button id="copy" type="button" hidden>コピー</button>
+  <div id="help">
+    <button id="kb" type="button">キーボードのマイクで話す</button>
+    <p id="helpText">話しても文字が出ない時はこちら。押したあと、キーボードの下にあるマイクの印を押して話します。</p>
+    <a id="outside" class="btn" href="?openExternalBrowser=1" hidden>Safariで開き直す</a>
+  </div>
   <textarea id="text" aria-label="文章" placeholder="話した言葉がここに出ます。押すと直せます。"></textarea>
   <div id="fixed" hidden><span id="fixedText"></span><button id="undo" type="button">元に戻す</button></div>
-  <button id="copy" type="button" hidden>コピー</button>
-  <button id="talk" type="button">話す</button>
   <div class="row">
     <button id="redo" type="button">やり直し</button>
     <button id="clear" type="button">消す</button>
   </div>
   <a id="line" class="btn off" aria-disabled="true">LINEで開く（送る相手を選ぶ）</a>
+  <details>
+    <summary>調子を見る</summary>
+    <pre id="diag"></pre>
+    <p>話した中身はここに出ません。どこへも送りません。</p>
+  </details>
 </main>
 <script>
 "use strict";
@@ -87,34 +108,49 @@ function tidy(raw) {
   return { text: s, changes: [...new Set(changes)] };
 }
 
+/* 思わぬ所で止まった時も、黙ったままにしない（出すのはエラーの名前だけ） */
+window.addEventListener("error", e => {
+  lastError = "画面の不具合 " + ((e.error && e.error.name) || "") + " " + (e.lineno || "");
+  drawDiag();
+  say("うまく動きませんでした。下の「キーボードのマイクで話す」を押してください", "warn");
+  help(true);
+});
+
 /* ---- 画面 ---- */
 const $ = id => document.getElementById(id);
 const box = $("text"), talk = $("talk"), copyBtn = $("copy"), lineLink = $("line");
 let session = null;      // いま聞いている1回分
 let copied = true;       // 今の文章がコピー済みか（済みなら次は新しい文章から始める）
 let undoText = null;
+let noTidy = false;      // 「元に戻す」で直しを断った文章は、もう一度直さない
+let undoIsTidy = false;
 let copyNo = 0;          // 古いコピーの結果を画面に出さないための番号
 
 function say(msg, kind) { $("status").textContent = msg; $("status").className = kind || ""; }
 function refresh() {
-  const t = box.value.trim(), on = !!session;
-  talk.textContent = on ? "終わってコピー" : "話す";
-  talk.classList.toggle("rec", on);
+  const t = finalText().text, on = !!session;
+  const hearing = on && (session.live || session.ended);
+  talk.textContent = !on ? (t && !copied ? "続けて話す" : "話す") : hearing ? "終わってコピー" : "準備中（押すとやめる）";
+  talk.classList.toggle("rec", hearing);
+  talk.classList.toggle("wait", on && !hearing);
   const usable = t && !on;
   lineLink.classList.toggle("off", !usable);
   lineLink.setAttribute("aria-disabled", String(!usable));
   if (usable) lineLink.href = "https://line.me/R/share?text=" + encodeURIComponent(t.toWellFormed ? t.toWellFormed() : t);
   else lineLink.removeAttribute("href");
 }
-function note(msg, before) {
-  undoText = before;
+function finalText() {   // コピーとLINEに渡す文章。どちらも同じ直しを通す
+  return noTidy ? { text: box.value.trim(), changes: [] } : tidy(box.value);
+}
+function note(msg, before, isTidy) {
+  undoText = before; undoIsTidy = !!isTidy;
   $("fixedText").textContent = msg;
   $("fixed").hidden = !msg;
 }
-function setTidied(raw) {
-  const r = tidy(raw);
+function setTidied() {
+  const raw = box.value, r = finalText();
   box.value = r.text;
-  note(r.changes.length ? "直した所：" + r.changes.join("、") : "", raw);
+  note(r.changes.length ? "直した所：" + r.changes.join("、") : "", raw, true);
   return r.text;
 }
 
@@ -141,7 +177,7 @@ async function copyFrom(textPromise) {
 function copyDone() {
   copied = true;
   copyBtn.hidden = true;
-  say("コピーしました", "ok");
+  refresh(); say("コピーしました", "ok");
 }
 function askCopy(msg) {
   copied = false;
@@ -156,7 +192,8 @@ function oldCopy() {     // 新しい方法がだめな時の、昔からの方�
   return ok;
 }
 copyBtn.onclick = async () => {
-  const t = setTidied(box.value);
+  box.blur();                                 // キーボードの音声入力を終わらせる
+  const t = setTidied();
   refresh();
   if (!t) { copyBtn.hidden = true; return say("文章がありません", "warn"); }
   const no = ++copyNo;
@@ -166,67 +203,208 @@ copyBtn.onclick = async () => {
   ok ? copyDone() : askCopy("コピーできません。文章を長く押して「コピー」を選んでください");
 };
 
-/* ---- 聞き取り ---- */
-const KEYBOARD = "上の欄を押して、キーボードのマイクで話してください";
+/* ---- 調子を見る ----
+   開き方・エラー名・合図の順番だけ。話した中身は入れない。 */
+const Rec = () => window.SpeechRecognition || window.webkitSpeechRecognition;
+const UA = () => navigator.userAgent;
+const isPhone = () => /iPhone|iPad|iPod/.test(UA()) || (/Macintosh/.test(UA()) && navigator.maxTouchPoints > 1);
+const inLine = () => /\bLine\//i.test(UA());
+function place() {
+  const u = UA();
+  if (inLine()) return "LINEの中";
+  if (/FBAN|FBAV|Instagram|GSA\//.test(u)) return "ほかのアプリの中";
+  if (navigator.standalone) return "ホーム画面から";
+  if (/CriOS/.test(u)) return "Chrome（iPhone）";
+  if (isPhone()) return /Safari\//.test(u) ? "Safari" : "ほかのアプリの中";
+  return "iPhone以外";
+}
+let marks = [], markFrom = 0, lastError = "なし", tries = 0;
+function mark(name) {
+  const last = marks[marks.length - 1];
+  if (last && last.name === name) last.n++;
+  else marks.push({ name, n: 1, at: Date.now() - markFrom });
+  if (marks.length > 30) marks.shift();
+  drawDiag();
+}
+function drawDiag() {
+  const v = /Version\/([\d.]+)/.exec(UA());
+  $("diag").textContent = [
+    "開き方：" + place() + (v ? "（" + v[1] + "）" : ""),
+    "聞き取りの機能：" + (Rec() ? "あり" : "なし"),
+    "話した回数：" + tries,
+    "エラー：" + lastError,
+    "合図：" + (marks.map(m => m.name + (m.n > 1 ? "×" + m.n : "") + " " + (m.at / 1000).toFixed(1) + "秒").join(" → ") || "まだなし")
+  ].join("\n");
+}
+
+/* ---- 聞き取り ----
+   iOS 27 には、2回目から声が届かなくなる不具合の報告がある（bugs.webkit.org 321436）。
+   途中で stop / abort すると、そのあとの聞き取りが続けて効かなくなるとされる。
+   効いたと報告のある形に合わせ、iPhoneでは「短い声を流す → 1回ぶん聞く → 自然に終わるのを待つ」にする。 */
+const HELP = "話しても文字が出ない時はこちら。押したあと、キーボードの下にあるマイクの印を押して話します。";
+const REOPEN = "「話す」は、Safariを一度終わらせて開き直すか、1〜2分待つと戻ることがあります。";
 const ERRORS = {
-  "not-allowed": "マイクが許可されていません。" + KEYBOARD,
-  "service-not-allowed": "ここでは聞き取りが使えません。" + KEYBOARD,
-  "audio-capture": "マイクが使えません。" + KEYBOARD,
-  "network": "通信できず聞き取れません。" + KEYBOARD
+  "not-allowed": ["マイクが許可されていません", "Safariのアドレス欄のメニューで、マイクを「許可」にすると使えます。"],
+  "service-not-allowed": ["ここでは聞き取りが使えません", "Safariで開いているか、設定→一般→キーボード→「音声入力」がオンかを見てください。"],
+  "audio-capture": ["マイクが使えません", "電話やほかのアプリがマイクを使っていないか見てください。"],
+  "network": ["通信できず聞き取れません", "電波を確かめてください。"],
+  "language-not-supported": ["日本語の聞き取りが使えません", "設定→一般→キーボード→「音声入力」がオンかを見てください。"]
 };
+let leftover = null;     // 画面では終わったが、まだ自然に終わっていない聞き取り
+let direct = false;      // 声を流したあとでは始められなかった時、次は押してすぐ始める
+
+function help(on, extra) {
+  $("help").classList.toggle("on", on);
+  $("helpText").textContent = on ? "押したあと、キーボードの下にあるマイクの印を押して話してください。" + (extra || "") : HELP;
+}
+function failed(s) {
+  const e = ERRORS[s.error];
+  say((e ? e[0] : "声が聞き取れませんでした") + "。下の「キーボードのマイクで話す」を押してください", "warn");
+  help(true, e ? e[1] : isPhone() ? REOPEN : "");
+}
+function release(s) {    // 切らずに手放す。マイクが動き続けないよう、10秒で必ず切る
+  if (!s.live) return;
+  leftover = s;
+  s.letGo = setTimeout(() => cut(s), 10000);
+}
+function cut(s) {
+  if (!s.live) return;
+  mark("こちらで切った");
+  s.live = false;
+  try { s.rec.abort(); } catch (e) {}
+  gone(s);
+}
+function gone(s) {
+  clearTimeout(s.letGo);
+  if (leftover !== s) return;
+  leftover = null;
+  if (session && session.waiting) session.waiting();
+}
+function keepHeard(s) {  // 聞けた所までを、押せばコピーできる形で残す
+  session = null;
+  clearTimeout(s.timer);
+  if (s.heard) { setTidied(); refresh(); askCopy("聞き取れました。青いボタンでコピーします"); refresh(); help(false); }
+  else { box.value = s.before; copyBtn.hidden = copied; refresh(); }
+}
 function start(fresh) {
-  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!Rec) return say("ここでは聞き取りが使えません。" + KEYBOARD, "warn");
-  copyNo++;
-  const base = fresh || copied ? "" : box.value.trim();
-  const before = box.value;
-  const s = { rec: new Rec(), base, heard: "", ended: false, error: "", finish: null, timer: 0 };
-  s.rec.lang = "ja-JP"; s.rec.continuous = true; s.rec.interimResults = true;
-  s.rec.onresult = e => {
-    if (session !== s) return;
-    clearTimeout(s.timer);
-    s.heard = Array.from(e.results, r => r[0].transcript).join("");
-    box.value = s.base + (s.base && s.heard ? "\n" : "") + s.heard;
-    box.scrollTop = box.scrollHeight;
-    if (!s.finish && !s.ended) say("聞いています");
-  };
-  s.rec.onerror = e => { s.error = e.error; };
-  s.rec.onend = () => {
-    clearTimeout(s.timer);
-    s.ended = true;
-    if (s.finish) return s.finish();
-    if (session !== s) return;
-    if (s.heard) return say("聞き取りが止まりました。赤いボタンでコピーします", "warn");
-    session = null;
-    if (!box.value) box.value = s.base;
-    refresh();
-    say(ERRORS[s.error] || "声が聞き取れませんでした。もう一度押すか、" + KEYBOARD, "warn");
-  };
-  session = s;
-  box.value = base; box.blur();
+  copyNo++; tries++; marks = []; markFrom = Date.now(); lastError = "なし";
+  mark("押した"); help(false);
+  if (!Rec()) return failed({ error: "service-not-allowed" });
+  const phone = isPhone();
+  const s = { rec: null, phone, base: fresh || copied ? "" : finalText().text, before: box.value,
+    heard: "", live: false, ended: false, error: "", finish: null, timer: 0, waiting: null, letGo: 0 };
+  session = s; noTidy = false;
+  box.value = s.base; box.blur();
   note("", null); copyBtn.hidden = true;
+  refresh();
+  const cue = () => {
+    s.waiting = null; clearTimeout(s.timer);
+    if (session !== s) return;
+    if (phone && !direct && window.speechSynthesis && window.SpeechSynthesisUtterance) speakThen(s, () => listen(s));
+    else listen(s);
+  };
+  if (leftover) {
+    say("前の聞き取りが終わるのを待っています");
+    const old = leftover;
+    s.waiting = cue;
+    s.timer = setTimeout(() => cut(old), 4000);
+  } else cue();
+}
+function speakThen(s, next) {
+  say("「どうぞ」と声がしたら話してください");
+  const u = new SpeechSynthesisUtterance("どうぞ、話してください");
+  u.lang = "ja-JP";
+  s.voice = u;                                // 消されて合図が来なくなるのを防ぐ
+  let over = false;
+  const go = why => {
+    if (over) return;
+    over = true; clearTimeout(s.timer);
+    if (session !== s) return;
+    mark(why); next();
+  };
+  u.onend = () => go("声の終わり");
+  u.onerror = () => go("声が出せない");
+  s.timer = setTimeout(() => { go("声の合図なし"); }, 3000);
+  try {
+    if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
+    speechSynthesis.speak(u); mark("声を流す");
+  } catch (e) { go("声が出せない"); }
+}
+function listen(s) {
+  const rec = s.rec = new (Rec())();
+  rec.lang = "ja-JP"; rec.continuous = !s.phone; rec.interimResults = true;
+  rec.onstart = () => { s.started = true; mark("開始"); };
+  rec.onaudiostart = () => mark("マイク");
+  rec.onspeechstart = () => mark("声あり");
+  rec.onspeechend = () => mark("声の区切り");
+  rec.onaudioend = () => mark("マイク終わり");
+  rec.onresult = e => {
+    mark("文字");
+    if (session !== s) return;
+    const heard = Array.from(e.results, r => r[0].transcript).join("");
+    if (!heard.trim()) return;                // 空の結果で、聞けた文を消さない
+    clearTimeout(s.timer);
+    s.heard = heard;
+    box.value = s.base + (s.base ? "\n" : "") + heard;
+    box.scrollTop = box.scrollHeight;
+    if (!s.finish && !s.ended) { say("聞いています"); help(false); }
+  };
+  rec.onerror = e => { s.error = e.error; lastError = String(e.error); mark("エラー"); };
+  rec.onend = () => {
+    s.live = false; s.ended = true;
+    mark("終わり"); gone(s);
+    if (session !== s) return;
+    clearTimeout(s.timer);
+    if (s.finish) return s.finish();
+    if (s.heard) {
+      if (s.phone) return keepHeard(s);
+      return say("聞き取りが止まりました。赤いボタンでコピーします", "warn");
+    }
+    keepHeard(s);
+    if (s.phone && !direct && s.error === "not-allowed" && !s.started) {
+      direct = true;
+      return say("もう一度「話す」を押してください", "warn");
+    }
+    failed(s);
+  };
+  s.live = true;
   refresh(); say("聞いています。話してください");
-  // iPhoneには、マイクが動いて見えるのに文字が来ない不具合の報告がある
-  s.timer = setTimeout(() => { if (session === s && !s.heard) say("文字が出ない時は、" + KEYBOARD, "warn"); }, 7000);
-  try { s.rec.start(); }
-  catch (e) { session = null; box.value = before; refresh(); say("聞き取りを始められません。" + KEYBOARD, "warn"); }
+  s.timer = setTimeout(() => {
+    if (session !== s) return;
+    mark("文字が来ない");
+    say("まだ文字が出ません。話しているのに出ない時は、下の「キーボードのマイクで話す」を押してください", "warn");
+    help(true, s.phone ? REOPEN : "");
+    if (s.phone) s.timer = setTimeout(() => {  // 聞こえないまま待たせ続けない
+      if (session !== s || s.finish) return;
+      keepHeard(s); cut(s); failed(s);
+    }, 10000);
+  }, 4000);
+  try { rec.start(); }
+  catch (e) {
+    s.live = false; lastError = e.name; mark("始められない");
+    keepHeard(s); failed(s);
+  }
 }
 function stop() {
   const s = session;
   if (s.finish) return;                       // 二度押し
+  if (!s.rec) { mark("やめた"); cancel(); box.value = s.before; copyBtn.hidden = copied; refresh(); return say("ボタンを押して話してください"); }
   clearTimeout(s.timer);
+  mark("終わりを押した");
   talk.disabled = true;
   say("文章を整えています");
   const done = new Promise((resolve, reject) => {
     let over = false;
     s.finish = () => {
       if (over) return;
-      over = true;
-      const t = s.heard ? setTidied(box.value) : "";
-      session = null; talk.disabled = false; refresh();
-      if (t) { copied = false; resolve(t); }
+      over = true; clearTimeout(s.timer);
+      const t = s.heard ? setTidied() : "";
+      session = null; talk.disabled = false;
+      release(s);
+      if (t) { copied = false; refresh(); help(false); resolve(t); }
       else {
-        say(ERRORS[s.error] || "声が聞き取れませんでした。もう一度押すか、" + KEYBOARD, "warn");
+        box.value = s.before; copyBtn.hidden = copied; refresh();
+        failed(s);
         reject(new Error("空"));
       }
     };
@@ -235,16 +413,17 @@ function stop() {
   copyFrom(done);                             // 押した操作の中で始める
   if (s.ended) s.finish();
   else {
-    try { s.rec.stop(); } catch (e) {}
-    setTimeout(s.finish, 1500);               // 終わりの合図が来ない時も待ち続けない
+    if (!s.phone) try { s.rec.stop(); } catch (e) {}
+    s.timer = setTimeout(s.finish, s.phone ? 3000 : 1500);   // 終わりの合図が来ない時も待ち続けない
   }
 }
-function cancel() {
+function cancel(now) {   // now：マイクをすぐ空ける必要がある時だけ切る
   const s = session;
   if (!s) return;
   session = null;
   clearTimeout(s.timer);
-  try { s.rec.abort(); } catch (e) {}
+  if (s.voice && !s.rec) try { speechSynthesis.cancel(); } catch (e) {}
+  if (now || !s.phone) cut(s); else release(s);
 }
 talk.onclick = () => session ? stop() : start(false);
 $("redo").onclick = () => {
@@ -255,30 +434,70 @@ $("clear").onclick = () => {
   if (session && session.finish) return;
   cancel(); copyNo++;
   const old = box.value;
-  box.value = ""; copied = true; copyBtn.hidden = true;
+  box.value = ""; copied = true; copyBtn.hidden = true; noTidy = false; help(false);
   note(old ? "文章を消しました" : "", old);
   refresh(); say("ボタンを押して話してください");
 };
 $("undo").onclick = () => {
   if (session) return;
   box.value = undoText || "";
+  noTidy = undoIsTidy; copied = false;
   note("", null); refresh();
   // 戻した文章をもう一度整えると同じ直しが入るので、そのままコピーする
-  copyFrom(Promise.resolve(box.value));
+  copyFrom(Promise.resolve(finalText().text));
 };
 /* 文字の欄を押したら、聞き取りをやめて手直し・キーボードのマイクに譲る */
 box.addEventListener("focus", () => {
+  document.body.classList.add("typing");      // キーボードが出ても、案内とコピーが見えるように上を詰める
+  if (leftover) cut(leftover);
   if (!session || session.finish) return;
-  cancel(); copied = !box.value; refresh();
+  const s = session;
+  cancel(true);
+  copied = !box.value.trim(); refresh();
   say("ここで直すか、キーボードのマイクで話せます");
-  copyBtn.hidden = !box.value;
+  copyBtn.hidden = copied;
+});
+box.addEventListener("blur", () => setTimeout(() => {   // 押している途中でボタンが動かないよう、少し待つ
+  if (document.activeElement !== box) document.body.classList.remove("typing");
+}, 400));
+$("kb").onclick = () => {
+  if (session && session.finish) return;
+  if (session) cancel(true);
+  copyNo++;
+  if (copied && box.value) { const old = box.value; box.value = ""; noTidy = false; note("前の文章を消しました", old); }
+  help(true);
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  copied = !box.value.trim(); copyBtn.hidden = copied; refresh();
+  say("キーボードの下のマイクを押して話してください。終わったら青いボタンでコピーします");
+};
+/* LINEに渡す直前にも同じ直しを通す（コピーと中身をそろえる） */
+lineLink.addEventListener("click", e => {
+  if (session || !box.value.trim()) return e.preventDefault();
+  box.blur(); setTidied(); refresh();
+});
+/* 画面が隠れたら、マイクを動かしたままにしない */
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return;
+  if (leftover) cut(leftover);
+  const s = session;
+  if (!s || s.finish) return;
+  mark("画面が隠れた");
+  cancel(true); keepHeard(s);
+  if (!s.heard) { say("ボタンを押して話してください"); }
 });
 box.addEventListener("input", () => {
-  copyNo++; copied = !box.value.trim(); note("", null);
+  copyNo++; copied = !box.value.trim(); noTidy = false; note("", null);
   copyBtn.hidden = copied; refresh();
   say(copied ? "ボタンを押して話してください" : "直したら、青いボタンでコピーします");
 });
-if (navigator.standalone) say("ホーム画面からでは聞き取れないことがあります。Safariで開いてください", "warn");
+if (inLine() || place() === "ほかのアプリの中") {
+  say("ここでは聞き取れないことがあります。Safariで開いてください", "warn");
+  $("outside").hidden = !inLine();
+}
+else say("ボタンを押して話してください");
+talk.disabled = false;
+drawDiag();
 refresh();
 </script>
 </body>
