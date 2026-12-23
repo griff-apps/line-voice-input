@@ -38,6 +38,8 @@ textarea::placeholder{color:var(--sub);opacity:1}
 #fixed{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub);line-height:1.4}
 #fixed span{flex:1;overflow-wrap:anywhere}
 #fixed button{flex:none;font-size:14px;padding:6px 12px;min-height:44px}
+#ask{background:var(--warn);border-radius:14px;padding:10px;display:flex;flex-direction:column;gap:8px}
+#ask p{margin:0;font-size:15px;font-weight:700}
 .off{opacity:.45;pointer-events:none}
 body.typing #talk,body.typing #help{display:none}
 #help{border:1px solid var(--line);border-radius:14px;padding:10px;background:var(--card);font-size:15px;line-height:1.5;display:flex;flex-direction:column;gap:8px}
@@ -52,15 +54,16 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer}
 <body>
 <main>
   <div id="status" role="status" aria-live="polite">準備しています。このまま変わらない時は、Safariで開き直してください</div>
+  <div id="ask" hidden><p>どちらを直しますか（まだ直していません）</p></div>
   <button id="talk" type="button" disabled>準備中</button>
   <button id="copy" type="button" hidden>コピー</button>
+  <div id="fixed" hidden><span id="fixedText"></span><button id="undo" type="button">元の文に戻す</button></div>
   <div id="help">
     <button id="kb" type="button">キーボードのマイクで話す</button>
     <p id="helpText">話しても文字が出ない時はこちら。押したあと、キーボードの下にあるマイクの印を押して話します。</p>
     <a id="outside" class="btn" href="?openExternalBrowser=1" hidden>Safariで開き直す</a>
   </div>
   <textarea id="text" aria-label="文章" placeholder="話した言葉がここに出ます。押すと直せます。"></textarea>
-  <div id="fixed" hidden><span id="fixedText"></span><button id="undo" type="button">元に戻す</button></div>
   <div class="row">
     <button id="redo" type="button">やり直し</button>
     <button id="clear" type="button">消す</button>
@@ -94,18 +97,228 @@ const WORDS = [
   [/コーデックス|コデックス/g, "Codex"],
   [/ジェミニー|じぇみに/g, "Gemini"]
 ];
+/* ---- 言いよどみ・言い直し ----
+   迷う所は直さない。言い直しは「同じ種類の言葉が前の文に1つだけ」の時に、そこだけ差し替える。 */
+const SEP = "[、。，,．\\s]*";
+const N = "[0-9０-９〇一二三四五六七八九十百千万][0-9０-９〇一二三四五六七八九十百千万,，.]*";
+const KANA_N = "(?:にじゅう|じゅう)(?:いち|に|さん|よ|ご|ろく|しち|なな|はち|く)?|(?<![ぁ-んァ-ヶ一-龠])(?:いち|に|さん|よ|ご|ろく|しち|はち|く)";
+const DAY = "一昨日|おととい|昨日|きのう|今日|本日|明後日|あさって|明日|あした";
+const WEEK = "再来週|来週|今週|先週";
+const PLACES = "前橋|高崎|沼田|渋川|伊勢崎|太田|桐生|館林|みなかみ|東京|渋谷|新宿|池袋|上野|大宮|品川|横浜|相模大野|埼玉|群馬";
+const SUBJECTS = "英語|数学|国語|算数|理科|社会|物理|化学|生物|日本史|世界史|地理";
+// [種類, 前に付く言葉, 本体]
+const KINDS = [
+  ["時刻", "(?:午前|午後|朝の?|夜の?|夕方の?)", "(?:(?:" + N + "|" + KANA_N + ")(?:時|じ)(?:半|はん|" + N + "分)?(?!間(?!違)|的|期|代|点|刻)|[0-9]{1,2}[:：][0-9]{2})"],
+  ["時間", "", "(?:" + N + ")時間半?(?!違)"],
+  ["日付", "(?:" + N + ")月", "(?:" + N + ")日(?![間目中曜])"],
+  ["月", "", "(?:" + N + ")月(?![0-9０-９一二三四五六七八九十曜])"],
+  ["曜日", "(?:(?:" + WEEK + ")の?)", "(?:[月火水木金土日]曜日?|(?:げつ|すい|もく|きん|にち)ようび?|(?:か|ど)ようび)"],
+  ["日", "", "(?:" + DAY + ")"],
+  ["週", "", "(?:" + WEEK + ")"],
+  ["金額", "", "(?:" + N + ")円"],
+  ["人数", "", "(?:(?:" + N + ")[人名](?![目組前])|ひとり|ふたり)"],
+  ["分", "", "[0-9０-９]+分(?!の)"],
+  ["学年", "", "(?:" + N + ")年生"],
+  ["組", "", "[A-Za-zＡ-Ｚ0-9０-９]組"],
+  ...["個", "枚", "本", "冊", "台", "回", "部", "通", "件", "ページ", "番", "号", "階", "箱", "点", "パーセント", "%"].map(u => [u, "", "(?:" + N + ")" + u + "(?!目)"]),
+  ["地名", "", "(?:" + PLACES + ")(?![校駅市町県高店]|さん|先生|君|教室)"],
+  ["教科", "", "(?:" + SUBJECTS + ")(?![一-龠])"],
+  ...["校", "駅", "教室", "市", "町", "県", "店"].map(u => ["場所（" + u + "）", "", "[一-龠ァ-ヶー]{1,8}" + u]),
+  ...["さん", "先生", "君", "くん", "ちゃん", "様"].map(u => ["名前（" + u + "）", "", "(?:[一-龠]{1,8}|[ァ-ヶー]{2,8})" + u])
+].map(([kind, pre, core]) => ({ kind, re: new RegExp((pre ? "(" + pre + ")?" : "()") + "(" + core + ")", "g") }));
+const CAREFUL = /^(場所|名前|地名|教科)/;
+const LEAD = new RegExp("^(?:" + DAY + "|" + WEEK + "|月曜日?|火曜日?|水曜日?|木曜日?|金曜日?|土曜日?|日曜日?|[時分日月円人半])");
+const NOT_NAME = /^(?:学校|高校|中学校|小学校|登校|下校|予備校|本校|他校|本店|書店|支店|都市|皆さん|皆様|お客様|客様)$/;
+
+function valuesIn(s, only) {
+  const out = [];
+  for (const k of KINDS) {
+    if (only && k.kind !== only) continue;
+    for (const m of s.matchAll(k.re)) {
+      let pre = m[1] || "", core = m[2], at = m.index;
+      if (/^(場所|名前)/.test(k.kind)) {      // 「16時沼田校」の「時」などを名前に入れない
+        let x;
+        while ((x = LEAD.exec(core))) { core = core.slice(x[0].length); at += x[0].length; }
+        if (NOT_NAME.test(core) || core.length < 2 || /^(校|駅|教室|市|町|県|店|さん|先生|君|くん|ちゃん|様)$/.test(core)) continue;
+      }
+      out.push({ kind: k.kind, pre, core, at, end: at + pre.length + core.length });
+    }
+  }
+  return out;
+}
+function valueAt(s) {        // 先頭にある値（一番長い物）
+  return valuesIn(s.slice(0, 24)).filter(v => v.at === 0).sort((a, b) => b.end - a.end)[0] || null;
+}
+function valueBefore(s) {    // 末尾にある値
+  return valuesIn(s).filter(v => v.end === s.length).sort((a, b) => a.at - b.at)[0] || null;
+}
+const KANA_VAL = { "にじゅう": 20, "じゅう": 10, "いち": 1, "に": 2, "さん": 3, "よ": 4, "ご": 5, "ろく": 6, "しち": 7, "なな": 7, "はち": 8, "く": 9 };
+function kanaTime(core) {    // じゅうしちじ → 17時
+  const m = /^([ぁ-ん]+)(?:時|じ)(半|はん)?$/.exec(core);
+  if (!m) return core;
+  let n = 0, r = m[1];
+  while (r) {
+    const k = Object.keys(KANA_VAL).find(x => r.startsWith(x));
+    if (!k) return core;
+    n += KANA_VAL[k]; r = r.slice(k.length);
+  }
+  return n + "時" + (m[2] ? "半" : "");
+}
+function kanjiToDigits(core) {
+  return core.replace(/^([二]?十[一二三四五六七八九]?|[一二三四五六七八九])(?=[時日人名個枚本冊回分])/, k => {
+    const d = "一二三四五六七八九", i = k.indexOf("十");
+    if (i < 0) return d.indexOf(k) + 1;
+    return (i ? 20 : 10) + (k[i + 1] ? d.indexOf(k[i + 1]) + 1 : 0);
+  });
+}
+function swap(s, old, neu) { // old を neu に差し替える。「来週の」「午後」は、言い直しに無ければ残す
+  let core = kanaTime(neu.core);
+  if (/[0-9]/.test(old.core)) core = kanjiToDigits(core);
+  const from = neu.pre ? old.at : old.at + old.pre.length;
+  return s.slice(0, from) + neu.pre + core + s.slice(old.end);
+}
+const show = v => v.pre + v.core;
+
+const SORRY = "(?:ごめん(?:なさい|ね)?|すみません|すいません)";
+const KEY = "(?:(?:言い)?間違え(?:た|ました|ちゃった)|まちがえ(?:た|ました)|間違い(?:ました|です|だ)?|間違った|訂正(?:します|です)?|違う(?:違う)?|違った|違います|ちが(?:う|った)|じゃなくっ?て|ではなくて|じゃなかった|いや(?:いや)?|" + SORRY + ")";
+const CUE = new RegExp("(?:(?:あれ|あ[っー]*|えっ?)" + SEP + ")?" + KEY + "[わな]?(?:" + SEP + KEY + ")*", "g");
+const WEAK = new RegExp("^(?:あ[っー]*|えっ?|いや(?:いや)?|" + SORRY + "|[、。，,\\s])+$");
+const SEP_END = new RegExp(SEP + "$"), SEP_START = new RegExp("^" + SEP);
+const TAIL_END = /^(?:だった|でした|だね|だよ|ですね|です|だわ|だ|ね|よ|で|に|から|まで|へ)?(?=[、。，,\s]|$)/;
+
+function fixOnce(t, ask) {
+  for (const m of t.matchAll(CUE)) {
+    const gapB = SEP_END.exec(t.slice(0, m.index))[0];
+    const head = t.slice(0, m.index - gapB.length);
+    if (!head) continue;
+    const after = t.slice(m.index + m[0].length);
+    const tail = after.slice(SEP_START.exec(after)[0].length).replace(/^(?:正しくは|本当は|やっぱり?)[、\s]*/, "");
+    if (!tail) continue;
+    const contrast = /^(?:じゃ|では)/.test(m[0]);      // 「3時じゃなくて4時」は普通の文かもしれない
+    const weak = WEAK.test(m[0]);
+    const last = valueBefore(head);
+    const ended = /(?:ね|よ|です|ます|ました|ません|ください)$/.test(head);
+    if (!gapB && !ended && !(last && !contrast && /^(時刻|日付|曜日|日|金額)$/.test(last.kind))) continue;
+    if (/[？?]$/.test(head)) continue;
+
+    const first = valueAt(tail);
+    // すぐ前の言葉の言い直し：「3時、じゃなくて4時に行く」
+    const pm = /^(.*?)(に|で|から|まで|は|の|を|へ)?$/s.exec(head);
+    for (const p of pm[2] ? ["", pm[2]] : [""]) {
+      const h = p ? pm[1] : head, old = valueBefore(h);
+      if (!old || !first || !gapB && contrast) continue;
+      const neu = valuesIn(tail.slice(0, 24), old.kind).find(v => v.at === 0);
+      if (!neu || show(neu) === show(old)) continue;
+      const rest = tail.slice(neu.end);
+      if (/^(?:じゃな|ではな|じゃね)/.test(rest)) continue;
+      if (p && !rest.startsWith(p)) continue;
+      if (weak && CAREFUL.test(old.kind)) continue;
+      return { text: swap(h, old, neu) + rest, change: show(old) + "→" + show(neu) };
+    }
+    // 種類の分からない言葉は、同じ長さの漢字・カタカナどうしの時だけ
+    if (gapB && !weak && !first && !last) {
+      const x = /(?:^|[^一-龠ァ-ヶー])([一-龠]{2,3}|[ァ-ヶー]{3,})$/.exec(head);
+      const y = /^([一-龠]{2,3}|[ァ-ヶー]{3,})(?=[のにでをはがもとへ]|です|$)/.exec(tail);
+      if (x && y && x[1] !== y[1] && /[一-龠]/.test(x[1]) === /[一-龠]/.test(y[1]) && (/[ァ-ヶ]/.test(x[1]) || x[1].length === y[1].length))
+        return { text: head.slice(0, head.length - x[1].length) + tail, change: x[1] + "→" + y[1] };
+    }
+    if (!first) continue;
+
+    // 言い終えたあとの言い直し：「16時に向かうね、間違えた、17時」
+    const cut = Math.max(...["。", "！", "？", "!", "?", "\n"].map(c => head.lastIndexOf(c))) + 1;
+    const sent = head.slice(cut);
+    if (/(?:けど|けれど|が|のに|たら|れば|と思って)$/.test(sent) || /(?:って|と)(?:言|伝え|書|聞|思)/.test(sent)) continue;
+    const news = [first];
+    let at = first.end;
+    for (;;) {
+      const j = /^(?:の|、)?/.exec(tail.slice(at))[0].length;
+      const v = valueAt(tail.slice(at + j));
+      if (!v || news.some(n => n.kind === v.kind)) break;
+      news.push(v); at += j + v.end;
+    }
+    const rest = tail.slice(at);
+    if (weak && news.some(n => n.kind === "金額")) continue;   // 「ごめん、500円」は不足の話かもしれない
+    if (news.some(n => CAREFUL.test(n.kind)) && (weak || /名前|場所/.test(sent) || !/(?:[ねよて]|ます|です|ました|ください|する|した|行く|会う)$/.test(sent))) continue;
+    const cands = news.map(n => valuesIn(sent, n.kind));
+    const te = TAIL_END.exec(rest);
+    let left = null;
+    if (te && !(weak && !/^(?:。|\s*$)/.test(rest.slice(te[0].length)))) left = rest.slice(te[0].length);
+    else if (cands.every(c => c.length === 1)) {   // 文ごと言い直した時：「…、間違えた、17時に向かうね」
+      const bare = s => s.replace(/[、。，,\s]/g, "");
+      const lastOld = cands.map(c => c[0]).sort((a, b) => b.end - a.end)[0];
+      if (bare(rest) && bare(rest) === bare(sent.slice(lastOld.end))) left = "";
+    }
+    if (left === null) continue;
+    if (cands.some(c => c.length === 0)) continue;
+    if (cands.every(c => c.length === 1)) {
+      if (news.every((n, i) => show(n) === show(cands[i][0]))) continue;
+      let s = sent;
+      news.map((n, i) => ({ n, o: cands[i][0] })).sort((a, b) => b.o.at - a.o.at).forEach(({ n, o }) => { s = swap(s, o, n); });
+      return { text: head.slice(0, cut) + s + left, change: news.map((n, i) => show(cands[i][0]) + "→" + show(n)).join("、") };
+    }
+    if (news.length === 1 && !ask.length) {         // 決められない時は選んでもらう
+      for (const o of cands[0]) if (show(o) !== show(first))
+        ask.push({ label: show(o) + " を " + show(first) + " に", text: head.slice(0, cut) + swap(sent, o, first) + left });
+    }
+  }
+  return null;
+}
+
 const EDGE = "(^|[、。！？!?\\s])";
+const TIMEISH = "(?:" + DAY + "|" + WEEK + "|[0-9０-９]|すみません|すいません|お疲れ|ちょっと)";
+const FILLERS = [
+  [/(?<![一-龠々])(?:えーっと|えーと|えっと|ええっと|ええと|うーんと)[、，,\s]*/g, ""],
+  [new RegExp(EDGE + "(?:(?:あのー+|あのう|えー+|そのー+|なんかー+|まあー+|んー+と?)[、，,\\s]*|(?:あの|その|なんか|まあ|まぁ)[、，,]\\s*)", "g"), "$1"],
+  [new RegExp(EDGE + "あの(?=" + TIMEISH + ")", "g"), "$1"]
+];
+const STAMMER = [            // 言いかけて止めた切れ端：「じゅ、10時」「か、火曜」
+  ["じゅう?", "1[0-9]|十"], ["いち?", "1[^0-9]|一"], ["に", "2|二"], ["さん?", "3|三"], ["よん?", "4|四"], ["ご", "5|五"], ["ろく?", "6|六"],
+  ["しち?|なな?", "7|七"], ["はち?", "8|八"], ["きゅ?う?|く", "9|九"],
+  ["げつ?", "月曜"], ["か", "火曜"], ["すい?", "水曜"], ["もく?", "木曜"], ["きん?", "金曜"], ["ど", "土曜"], ["にち?", "日曜"],
+  ["あし?", "明日"], ["あさっ?", "明後日"], ["きょ?う?", "今日"], ["きの?", "昨日"], ["らい?", "来週"], ["こん?", "今週"]
+].map(([k, w]) => new RegExp(EDGE + "(?:" + k + ")[、，,\\s]+(?=" + w + ")", "g"));
+function smooth(t) {
+  let p;
+  do {
+    p = t;
+    for (const [re, to] of FILLERS) t = t.replace(re, to);
+    for (const re of STAMMER) t = t.replace(re, "$1");
+    t = t.replace(new RegExp(EDGE + "([ぁぃいう-おか-てとな-ん]{1,2})[、，,\\s]+(?=\\2[ぁ-ん])", "g"), (m, e, k) => /^(?:で|と|え|は|うん|いや)$/.test(k) ? m : e)
+         .replace(new RegExp(EDGE + "([一-龠])[、，,\\s]+(?=\\2[一-龠])", "g"), (m, e, k) => /[一二三四五六七八九十]/.test(k) ? m : e)
+         .replace(new RegExp("(" + DAY + "|" + WEEK + "|[月火水木金土日]曜日?|[0-9]+時(?!間))(?:[、，,\\s]*\\1)+(?!曜|大工)", "g"), "$1")
+         .replace(/([一-龠ァ-ヶー]{2,})[、，,\s]+\1(?=[はがをにでも])/g, "$1")
+         .replace(/((?:[一-龠ァ-ヶー]{2,}|[私僕俺])[はがをでの])[、，,\s]*\1/g, "$1");
+  } while (t !== p);
+  return t;
+}
+const NEXT = "(?:" + DAY + "|" + WEEK + "|また|それで|それから|それと|あと|なので|だから|でも|ただ|ちなみに|よろしく|お願い|すみません|ありがとう|了解|では|じゃあ|そして|まず|なお)";
+function punctuate(t) {      // 句読点。はっきり切れる所だけ
+  return t
+    .replace(new RegExp("(です|ます|でし|まし)か[ 　]*(?=" + NEXT + ")", "g"), "$1か？")
+    .replace(new RegExp("((?:です|ます|ました|でした|ません|ください)(?:よね|ね|よ)?)[ 　]*(?=" + NEXT + ")", "g"), "$1。")
+    .replace(/((?:です|ます|ました|でした|ません)(?:よね|ね|よ)?|ください)[ 　]+(?=[ぁ-んァ-ヶ一-龠0-9])/g, "$1。")
+    .replace(/((?:です|ます|ました|でした|ません|んだ)(?:けど|ので|から)|(?:です|ます|ました|でした|ません)が)[ 　]*(?=[一-龠ァ-ヶ0-9])/g, "$1、")
+    .replace(/([ぁ-んァ-ヶ一-龠々ー、。？])[ 　]+(?=[ぁ-んァ-ヶ一-龠々ー0-9])/g, "$1")
+    .replace(/([0-9])[ 　]+(?=[ぁ-んァ-ヶ一-龠々])/g, "$1")
+    .replace(/、{2,}/g, "、").replace(/、+(?=[。？！\n]|$)/g, "").replace(/([。？！\n])[、。]+/g, "$1").replace(/^[、。\s]+/, "").trim();
+}
 function tidy(raw) {
   const changes = [];
   let s = raw;
-  const before = s;
-  s = s.replace(/(?<![一-龠々])(?:えーっと|えーと|えっと|ええっと|ええと)[、，,\s]*/g, "");
-  s = s.replace(new RegExp(EDGE + "(?:(?:あのー+|あのう|えー+)[、，,\\s]*|あの[、，,]\\s*)", "g"), "$1");
-  if (s !== before) changes.push("「えーと」などを消しました");
   for (const [re, to] of WORDS) s = s.replace(re, m => { changes.push(m + "→" + to); return to; });
-  s = s.replace(/([ぁ-んァ-ヶ一-龠々ー、。])[ 　]+(?=[ぁ-んァ-ヶ一-龠々ー])/g, "$1")
-       .replace(/、{2,}/g, "、").replace(/^[、\s]+/, "").trim();
-  return { text: s, changes: [...new Set(changes)] };
+  let q = smooth(s);
+  if (q !== s) changes.push("言いよどみ・繰り返しを消しました");
+  s = q;
+  let ask = [];
+  for (let i = 0; i < 6; i++) {
+    ask = [];
+    const r = fixOnce(s, ask);
+    if (!r) break;
+    s = r.text; changes.push(r.change);
+  }
+  q = smooth(punctuate(s));
+  if (q !== s && !changes.length) changes.push("句読点を整えました");
+  return { text: q, changes: [...new Set(changes)], ask: ask.map(a => ({ label: a.label, text: punctuate(a.text) })) };
 }
 
 /* 思わぬ所で止まった時も、黙ったままにしない（出すのはエラーの名前だけ） */
@@ -122,7 +335,7 @@ const box = $("text"), talk = $("talk"), copyBtn = $("copy"), lineLink = $("line
 let session = null;      // いま聞いている1回分
 let copied = true;       // 今の文章がコピー済みか（済みなら次は新しい文章から始める）
 let undoText = null;
-let noTidy = false;      // 「元に戻す」で直しを断った文章は、もう一度直さない
+let locked = "";         // 「元の文に戻す」で直しを断った文章は、もう一度直さない
 let undoIsTidy = false;
 let copyNo = 0;          // 古いコピーの結果を画面に出さないための番号
 
@@ -140,17 +353,39 @@ function refresh() {
   else lineLink.removeAttribute("href");
 }
 function finalText() {   // コピーとLINEに渡す文章。どちらも同じ直しを通す
-  return noTidy ? { text: box.value.trim(), changes: [] } : tidy(box.value);
+  const v = box.value;
+  if (!locked || !v.startsWith(locked)) return tidy(v);
+  const more = tidy(v.slice(locked.length));
+  return { text: locked + (more.text ? "\n" + more.text : ""), changes: more.changes,
+    ask: more.ask.map(a => ({ label: a.label, text: locked + "\n" + a.text })) };
+}
+function showAsk(list) {   // 決められない言い直しは、押して選んでもらう
+  document.querySelectorAll("#ask button").forEach(b => b.remove());
+  $("ask").hidden = !list.length;
+  for (const a of list) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = a.label;
+    b.onclick = () => {
+      if (session) return;
+      const old = undoIsTidy && undoText !== null ? undoText : box.value;
+      copyNo++; box.value = a.text; showAsk([]);
+      note("直した所：" + a.label, old, true);
+      refresh(); askCopy("直しました。青いボタンでコピーします"); refresh();
+    };
+    $("ask").append(b);
+  }
 }
 function note(msg, before, isTidy) {
   undoText = before; undoIsTidy = !!isTidy;
   $("fixedText").textContent = msg;
   $("fixed").hidden = !msg;
 }
-function setTidied() {
-  const raw = box.value, r = finalText();
+function setTidied(spoken) { // spoken：話したままの文。「元の文に戻す」で使う
+  const raw = spoken || box.value, r = finalText(), same = r.text === box.value;
   box.value = r.text;
-  note(r.changes.length ? "直した所：" + r.changes.join("、") : "", raw, true);
+  showAsk(r.ask);
+  if (same && !spoken) return r.text;         // もう整えてある文なら、「元の文に戻す」を残す
+  note(raw !== r.text && !r.changes.length ? "文を整えました" : r.changes.length ? "直した所：" + r.changes.join("、") : "", raw, true);
   return r.text;
 }
 
@@ -177,7 +412,9 @@ async function copyFrom(textPromise) {
 function copyDone() {
   copied = true;
   copyBtn.hidden = true;
-  refresh(); say("コピーしました", "ok");
+  refresh();
+  if ($("ask").hidden) say("コピーしました", "ok");
+  else say("話したままの文をコピーしました。直す時は下から選んでください", "warn");
 }
 function askCopy(msg) {
   copied = false;
@@ -283,7 +520,7 @@ function gone(s) {
 function keepHeard(s) {  // 聞けた所までを、押せばコピーできる形で残す
   session = null;
   clearTimeout(s.timer);
-  if (s.heard) { setTidied(); refresh(); askCopy("聞き取れました。青いボタンでコピーします"); refresh(); help(false); }
+  if (s.heard) { setTidied(s.rawBase + s.heard); refresh(); askCopy($("ask").hidden ? "聞き取れました。青いボタンでコピーします" : "言い直しがありそうです。下から選んでください"); refresh(); help(false); }
   else { box.value = s.before; copyBtn.hidden = copied; refresh(); }
 }
 function start(fresh) {
@@ -293,8 +530,10 @@ function start(fresh) {
   const phone = isPhone();
   const s = { rec: null, phone, base: fresh || copied ? "" : finalText().text, before: box.value,
     heard: "", live: false, ended: false, error: "", finish: null, timer: 0, waiting: null, letGo: 0 };
-  session = s; noTidy = false;
-  box.value = s.base; box.blur();
+  s.rawBase = s.base && undoIsTidy && undoText !== null ? undoText + "\n" : s.base ? s.base + "\n" : "";
+  session = s;
+  if (!s.base) locked = "";
+  box.value = s.base; box.blur(); showAsk([]);
   note("", null); copyBtn.hidden = true;
   refresh();
   const cue = () => {
@@ -398,7 +637,7 @@ function stop() {
     s.finish = () => {
       if (over) return;
       over = true; clearTimeout(s.timer);
-      const t = s.heard ? setTidied() : "";
+      const t = s.heard ? setTidied(s.rawBase + s.heard) : "";
       session = null; talk.disabled = false;
       release(s);
       if (t) { copied = false; refresh(); help(false); resolve(t); }
@@ -434,14 +673,14 @@ $("clear").onclick = () => {
   if (session && session.finish) return;
   cancel(); copyNo++;
   const old = box.value;
-  box.value = ""; copied = true; copyBtn.hidden = true; noTidy = false; help(false);
+  box.value = ""; copied = true; copyBtn.hidden = true; locked = ""; showAsk([]); help(false);
   note(old ? "文章を消しました" : "", old);
   refresh(); say("ボタンを押して話してください");
 };
 $("undo").onclick = () => {
   if (session) return;
   box.value = undoText || "";
-  noTidy = undoIsTidy; copied = false;
+  locked = undoIsTidy ? box.value : ""; copied = false; showAsk([]);
   note("", null); refresh();
   // 戻した文章をもう一度整えると同じ直しが入るので、そのままコピーする
   copyFrom(Promise.resolve(finalText().text));
@@ -464,7 +703,7 @@ $("kb").onclick = () => {
   if (session && session.finish) return;
   if (session) cancel(true);
   copyNo++;
-  if (copied && box.value) { const old = box.value; box.value = ""; noTidy = false; note("前の文章を消しました", old); }
+  if (copied && box.value) { const old = box.value; box.value = ""; locked = ""; showAsk([]); note("前の文章を消しました", old); }
   help(true);
   box.focus();
   box.setSelectionRange(box.value.length, box.value.length);
@@ -487,7 +726,7 @@ document.addEventListener("visibilitychange", () => {
   if (!s.heard) { say("ボタンを押して話してください"); }
 });
 box.addEventListener("input", () => {
-  copyNo++; copied = !box.value.trim(); noTidy = false; note("", null);
+  copyNo++; copied = !box.value.trim(); locked = ""; showAsk([]); note("", null);
   copyBtn.hidden = copied; refresh();
   say(copied ? "ボタンを押して話してください" : "直したら、青いボタンでコピーします");
 });
